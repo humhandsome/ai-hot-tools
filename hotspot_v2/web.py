@@ -4,6 +4,8 @@ from datetime import date, datetime, timedelta, timezone
 from urllib.parse import urlencode
 from uuid import uuid4
 
+import httpx
+import json
 from fastapi import Body, FastAPI, HTTPException, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
@@ -29,7 +31,8 @@ from hotspot_v2.research import (
 
 TRENDING_AI_TOOLS_SOURCE_ID = "github-ai-tools"
 TRENDING_AI_TOOLS_SOURCE_NAME = "GitHub AI Tools"
-TRENDING_AI_TOOLS_QUERY = "AI tool topic:ai"
+TRENDING_AI_TOOLS_BASE_QUERY = "AI tool"
+DESCRIPTION_TRANSLATION_CACHE: dict[tuple[str, str], str] = {}
 
 
 class EnqueueJobRequest(BaseModel):
@@ -85,13 +88,31 @@ class CreateDeepDiveRequest(BaseModel):
 
 
 class CollectTrendingToolsRequest(BaseModel):
+    topic: str = "ai"
     created_since: date | None = None
-    per_page: int = Field(default=100, ge=1, le=100)
+    per_page: int = Field(default=30, ge=1, le=100)
+
+    @field_validator("topic")
+    @classmethod
+    def validate_topic(cls, value: str) -> str:
+        trimmed = value.strip()
+        if not trimmed:
+            raise ValueError("Field must not be empty.")
+        return trimmed
 
 
 class SearchTrendingToolsRequest(BaseModel):
+    topic: str = "ai"
     created_since: date | None = None
-    per_page: int = Field(default=100, ge=1, le=100)
+    per_page: int = Field(default=30, ge=1, le=100)
+
+    @field_validator("topic")
+    @classmethod
+    def validate_topic(cls, value: str) -> str:
+        trimmed = value.strip()
+        if not trimmed:
+            raise ValueError("Field must not be empty.")
+        return trimmed
 
 
 class CreateWatchlistEntryRequest(BaseModel):
@@ -346,7 +367,7 @@ def serialize_trending_tool(repository: V2Repository, signal: CandidateSignal) -
         "id": signal.signal_id,
         "name": name,
         "fullName": full_name,
-        "description": extract_github_repository_description(excerpt),
+        "description": shorten_tool_description(extract_github_repository_description(excerpt)),
         "url": signal.canonical_url,
         "stars": int(adoption.get("stars") or 0),
         "forks": int(adoption.get("forks") or 0),
@@ -376,7 +397,7 @@ def serialize_github_repository_tool(
         "id": int(repository_item.get("id") or rank),
         "name": name,
         "fullName": full_name,
-        "description": str(repository_item.get("description") or ""),
+        "description": shorten_tool_description(str(repository_item.get("description") or "")),
         "url": str(repository_item.get("html_url") or ""),
         "stars": int(repository_item.get("stargazers_count") or 0),
         "forks": int(repository_item.get("forks_count") or 0),
@@ -395,6 +416,14 @@ def extract_github_repository_description(excerpt: str) -> str:
     if " Topics:" in text:
         text = text.split(" Topics:", 1)[0]
     return text
+
+
+def shorten_tool_description(description: str, *, max_chars: int = 88) -> str:
+    text = " ".join(str(description or "").split())
+    if len(text) <= max_chars:
+        return text
+    trimmed = text[:max_chars].rstrip("，、；;,. ")
+    return f"{trimmed}..."
 
 
 def extract_github_repository_language(excerpt: str) -> str | None:
@@ -425,8 +454,18 @@ def default_trending_created_since(now: datetime | None = None) -> date:
     return effective_now.astimezone(timezone.utc).date() - timedelta(days=7)
 
 
-def build_trending_ai_tools_source_url(*, created_since: date, per_page: int) -> str:
-    query = f"{TRENDING_AI_TOOLS_QUERY} created:>={created_since.isoformat()}"
+def build_trending_ai_tools_source_url(
+    *,
+    topic: str,
+    created_since: date,
+    per_page: int,
+) -> str:
+    normalized_topic = topic.strip()
+    query = (
+        f"{TRENDING_AI_TOOLS_BASE_QUERY} "
+        f"topic:{normalized_topic} "
+        f"created:>={created_since.isoformat()}"
+    )
     return "https://api.github.com/search/repositories?" + urlencode(
         {
             "q": query,
@@ -436,9 +475,14 @@ def build_trending_ai_tools_source_url(*, created_since: date, per_page: int) ->
         }
     )
 
-
-def search_github_trending_tools(*, created_since: date, per_page: int) -> list[dict[str, object]]:
+def search_github_trending_tools(
+    *,
+    topic: str,
+    created_since: date,
+    per_page: int,
+) -> list[dict[str, object]]:
     source_url = build_trending_ai_tools_source_url(
+        topic=topic,
         created_since=created_since,
         per_page=per_page,
     )
@@ -458,6 +502,168 @@ def search_github_trending_tools(*, created_since: date, per_page: int) -> list[
         for index, repository_item in enumerate(payload["items"], start=1)
         if isinstance(repository_item, dict)
     ]
+
+
+def should_translate_description(description: str) -> bool:
+    text = " ".join(str(description or "").split())
+    if not text:
+        return False
+    has_ascii_letters = any("a" <= char.lower() <= "z" for char in text)
+    has_cjk = any("\u4e00" <= char <= "\u9fff" for char in text)
+    return has_ascii_letters and not has_cjk
+
+
+def load_translation_runtime(repository: V2Repository) -> tuple[str, str, float] | None:
+    secret_reference = read_setting(repository, "deepseek_secret_reference", None)
+    try:
+        api_key = resolve_secret_reference(
+            str(secret_reference) if secret_reference is not None else None
+        )
+    except SecretResolutionError:
+        return None
+    configured_model = str(read_setting(repository, "research_model_id", "deepseek-chat"))
+    model_id = configured_model if configured_model.startswith("deepseek") else "deepseek-chat"
+    timeout_seconds = float(read_setting(repository, "research_request_timeout_seconds", 45))
+    return api_key, model_id, timeout_seconds
+
+
+def translate_github_descriptions(
+    repository: V2Repository,
+    tools: list[dict[str, object]],
+) -> list[dict[str, object]]:
+    translation_runtime = load_translation_runtime(repository)
+    if translation_runtime is None:
+        return tools
+
+    uncached_entries: list[dict[str, object]] = []
+    for tool in tools:
+        description = str(tool.get("description") or "")
+        if not should_translate_description(description):
+            continue
+        cache_key = build_translation_cache_key(tool)
+        if cache_key in DESCRIPTION_TRANSLATION_CACHE:
+            continue
+        uncached_entries.append(
+            {
+                "id": tool["id"],
+                "fullName": tool.get("fullName") or "",
+                "description": description,
+            }
+        )
+
+    if uncached_entries:
+        try:
+            api_key, model_id, timeout_seconds = translation_runtime
+            translated = request_deepseek_description_translations(
+                uncached_entries,
+                api_key=api_key,
+                model_id=model_id,
+                timeout_seconds=timeout_seconds,
+            )
+            for tool in tools:
+                cache_key = build_translation_cache_key(tool)
+                if cache_key in translated:
+                    DESCRIPTION_TRANSLATION_CACHE[cache_key] = translated[cache_key]
+        except Exception:
+            return tools
+
+    translated_tools: list[dict[str, object]] = []
+    for tool in tools:
+        description = str(tool.get("description") or "")
+        if not should_translate_description(description):
+            translated_tools.append(tool)
+            continue
+        cache_key = build_translation_cache_key(tool)
+        translated_description = DESCRIPTION_TRANSLATION_CACHE.get(cache_key, description)
+        translated_tool = dict(tool)
+        translated_tool["description"] = shorten_tool_description(translated_description)
+        translated_tools.append(translated_tool)
+    return translated_tools
+
+
+def build_translation_cache_key(tool: dict[str, object]) -> tuple[str, str]:
+    return (str(tool.get("fullName") or ""), str(tool.get("description") or ""))
+
+
+def request_deepseek_description_translations(
+    entries: list[dict[str, object]],
+    *,
+    api_key: str,
+    model_id: str,
+    timeout_seconds: float,
+) -> dict[tuple[str, str], str]:
+    response = httpx.post(
+        "https://api.deepseek.com/chat/completions",
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+        },
+        json={
+            "model": model_id,
+            "messages": [
+                {
+                    "role": "system",
+                    "content": (
+                        "You are a translation assistant. Translate GitHub repository descriptions "
+                        "into concise Simplified Chinese. Keep repository names, URLs, code, and "
+                        "proper nouns unchanged where appropriate. Return valid JSON only."
+                    ),
+                },
+                {
+                    "role": "user",
+                    "content": build_translation_prompt(entries),
+                },
+            ],
+            "response_format": {"type": "json_object"},
+        },
+        timeout=httpx.Timeout(timeout_seconds, connect=min(timeout_seconds, 15.0)),
+    )
+    response.raise_for_status()
+    payload = response.json()
+    content = payload["choices"][0]["message"]["content"]
+    result = json.loads(content)
+    translations = result.get("translations")
+    if not isinstance(translations, list):
+        return {}
+    translated_map: dict[tuple[str, str], str] = {}
+    original_by_id = {
+        int(entry["id"]): (
+            str(entry["fullName"]),
+            str(entry["description"]),
+        )
+        for entry in entries
+    }
+    for translation in translations:
+        if not isinstance(translation, dict):
+            continue
+        translation_id = int(translation.get("id") or 0)
+        translated_text = " ".join(str(translation.get("text") or "").split())
+        if translation_id not in original_by_id or not translated_text:
+            continue
+        translated_map[original_by_id[translation_id]] = translated_text
+    return translated_map
+
+
+def build_translation_prompt(entries: list[dict[str, object]]) -> str:
+    return json.dumps(
+        {
+            "task": "translate_repository_descriptions",
+            "target_language": "简体中文",
+            "requirements": [
+                "只翻译 description 文本，不改写 repository fullName。",
+                "翻译要自然、简洁、适合在工具卡片中展示。",
+                "保留专有名词、代码名、Agent、MCP、CLI、API、URL 等必要术语。",
+                "如果原文已经是简体中文，则原样返回。",
+            ],
+            "input": entries,
+            "output_schema": {
+                "translations": [
+                    {"id": "int", "text": "string"}
+                ]
+            },
+        },
+        ensure_ascii=False,
+    )
 
 
 def list_trending_tool_signals(repository: V2Repository) -> list[CandidateSignal]:
@@ -828,21 +1034,26 @@ def create_app(db_path: str | Path = "var/hotspot-v2.db") -> FastAPI:
         request: SearchTrendingToolsRequest | None = Body(default=None),
     ) -> SuccessResponse:
         search_config = request or SearchTrendingToolsRequest()
+        topic = search_config.topic.strip()
         created_since = search_config.created_since or default_trending_created_since()
         try:
             tools = search_github_trending_tools(
+                topic=topic,
                 created_since=created_since,
                 per_page=search_config.per_page,
             )
+            tools = translate_github_descriptions(repository, tools)
         except Exception as exc:
             raise HTTPException(status_code=502, detail=str(exc)) from exc
         return SuccessResponse(
             data={
                 "tools": tools,
                 "query": {
+                    "topic": topic,
                     "created_since": created_since.isoformat(),
                     "per_page": search_config.per_page,
                     "url": build_trending_ai_tools_source_url(
+                        topic=topic,
                         created_since=created_since,
                         per_page=search_config.per_page,
                     ),
@@ -859,8 +1070,10 @@ def create_app(db_path: str | Path = "var/hotspot-v2.db") -> FastAPI:
         request: CollectTrendingToolsRequest | None = Body(default=None),
     ) -> SuccessResponse:
         collect_config = request or CollectTrendingToolsRequest()
+        topic = collect_config.topic.strip()
         created_since = collect_config.created_since or default_trending_created_since()
         source_url = build_trending_ai_tools_source_url(
+            topic=topic,
             created_since=created_since,
             per_page=collect_config.per_page,
         )

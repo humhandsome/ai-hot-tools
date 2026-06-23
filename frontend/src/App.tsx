@@ -7,6 +7,7 @@ import "./styles.css";
 type SearchResponse = {
   tools: AITool[];
   query: {
+    topic: string;
     created_since: string;
     per_page: number;
     url: string;
@@ -47,14 +48,17 @@ export default function App() {
   const searchCache = useRef(new Map<string, SearchResponse>());
   const [tools, setTools] = useState<AITool[]>([]);
   const [searching, setSearching] = useState(false);
+  const [showSearchConfig, setShowSearchConfig] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState("");
+  const [topic, setTopic] = useState("ai");
   const [createdSince, setCreatedSince] = useState(defaultCreatedSince);
-  const [perPage, setPerPage] = useState(100);
+  const [perPage, setPerPage] = useState(30);
 
   function searchCacheKey() {
     return JSON.stringify({
+      topic: topic.trim() || "ai",
       created_since: createdSince || null,
       per_page: perPage
     });
@@ -67,7 +71,7 @@ export default function App() {
       setTools(cached.tools);
       setError(null);
       setNotice(
-        `已使用缓存结果：创建时间不早于 ${cached.query.created_since}，共 ${cached.tools.length} 个项目。`
+        `已使用缓存结果：主题 ${cached.query.topic}，创建时间不早于 ${cached.query.created_since}，共 ${cached.tools.length} 个项目。`
       );
       return;
     }
@@ -82,6 +86,7 @@ export default function App() {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
+          topic: topic.trim() || "ai",
           created_since: createdSince || null,
           per_page: perPage
         })
@@ -89,7 +94,7 @@ export default function App() {
       searchCache.current.set(cacheKey, payload.data);
       setTools(payload.data.tools);
       setNotice(
-        `${options?.silent ? "已自动完成默认搜索" : "已完成 GitHub 搜索"}：创建时间不早于 ${payload.data.query.created_since}，本次返回 ${payload.data.tools.length} 个项目。`
+        `${options?.silent ? "已自动完成默认搜索" : "已完成 GitHub 搜索"}：主题 ${payload.data.query.topic}，创建时间不早于 ${payload.data.query.created_since}，本次返回 ${payload.data.tools.length} 个项目。`
       );
     } catch (err) {
       setError(err instanceof Error ? err.message : "搜索 GitHub 项目失败。");
@@ -133,34 +138,6 @@ export default function App() {
           使用 GitHub 仓库搜索能力，按创建时间筛选最近出现的热门 AI 工具、Agent、导航与开发资源。
         </p>
 
-        <div className="collect-controls" aria-label="GitHub 搜索参数">
-          <label>
-            <span>创建时间不早于</span>
-            <input
-              type="date"
-              value={createdSince}
-              onChange={(event) => setCreatedSince(event.target.value)}
-              aria-label="创建时间不早于"
-            />
-          </label>
-          <label>
-            <span>每次拉取数量</span>
-            <select
-              value={perPage}
-              onChange={(event) => setPerPage(Number(event.target.value))}
-              aria-label="每次拉取数量"
-            >
-              <option value={10}>10</option>
-              <option value={30}>30</option>
-              <option value={50}>50</option>
-              <option value={100}>100</option>
-            </select>
-          </label>
-          <p>
-            当前 GitHub 查询：<code>{`created:>=${createdSince}`}</code>，按 Star 排名拉取前 {perPage} 个项目。
-          </p>
-        </div>
-
         <div className="hero-actions">
           <label className="search-box">
             <span aria-hidden="true">⌕</span>
@@ -171,6 +148,17 @@ export default function App() {
               aria-label="搜索工具、主题、语言或简介"
             />
           </label>
+          <button
+            type="button"
+            className="secondary-action"
+            aria-expanded={showSearchConfig}
+            aria-controls="search-config-panel"
+            onClick={() => {
+              setShowSearchConfig((value) => !value);
+            }}
+          >
+            {showSearchConfig ? "收起搜索配置" : "搜索配置"}
+          </button>
           <button
             type="button"
             className="primary-action"
@@ -195,6 +183,47 @@ export default function App() {
             清空结果
           </button>
         </div>
+
+        {showSearchConfig ? (
+          <div
+            className="collect-controls"
+            id="search-config-panel"
+            aria-label="GitHub 搜索参数"
+          >
+            <label>
+              <span>主题关键词</span>
+              <input
+                type="text"
+                value={topic}
+                onChange={(event) => setTopic(event.target.value)}
+                placeholder="例如 ai"
+                aria-label="主题关键词"
+              />
+            </label>
+            <label>
+              <span>创建时间不早于</span>
+              <input
+                type="date"
+                value={createdSince}
+                onChange={(event) => setCreatedSince(event.target.value)}
+                aria-label="创建时间不早于"
+              />
+            </label>
+            <label>
+              <span>每次拉取数量</span>
+              <select
+                value={perPage}
+                onChange={(event) => setPerPage(Number(event.target.value))}
+                aria-label="每次拉取数量"
+              >
+                <option value={10}>10</option>
+                <option value={30}>30</option>
+                <option value={50}>50</option>
+                <option value={100}>100</option>
+              </select>
+            </label>
+          </div>
+        ) : null}
       </header>
 
       <main className="content">

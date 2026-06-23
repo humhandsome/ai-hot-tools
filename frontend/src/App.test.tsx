@@ -29,8 +29,9 @@ test("runs one default live GitHub search on first load instead of reading local
       data: {
         tools: [tool],
         query: {
+          topic: "ai",
           created_since: "2026-06-16",
-          per_page: 100,
+          per_page: 30,
           url: "https://api.github.com/search/repositories?q=AI+tool"
         }
       },
@@ -42,14 +43,14 @@ test("runs one default live GitHub search on first load instead of reading local
   render(<App />);
 
   expect(await screen.findByText("Daily AI Recommendations")).toBeInTheDocument();
-  expect(screen.getByLabelText("创建时间不早于")).toBeInTheDocument();
-  expect(screen.getByLabelText("每次拉取数量")).toHaveValue("100");
+  expect(screen.queryByLabelText("主题关键词")).not.toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "搜索配置" })).toBeInTheDocument();
   expect(await screen.findByText("example/ai-tool")).toBeInTheDocument();
   expect(fetchMock).toHaveBeenCalledWith(
     "/api/v1/trending-tools/search",
     expect.objectContaining({
       method: "POST",
-      body: expect.stringContaining("\"per_page\":100")
+      body: expect.stringContaining("\"topic\":\"ai\"")
     })
   );
   expect(fetchMock).not.toHaveBeenCalledWith("/api/v1/trending-tools", expect.anything());
@@ -62,8 +63,9 @@ test("renders only the projects returned by the clicked GitHub search", async ()
       data: {
         tools: [tool],
         query: {
+          topic: "agent",
           created_since: "2026-06-16",
-          per_page: 100,
+          per_page: 30,
           url: "https://api.github.com/search/repositories?q=AI+tool"
         }
       },
@@ -74,6 +76,11 @@ test("renders only the projects returned by the clicked GitHub search", async ()
 
   render(<App />);
 
+  fireEvent.click(screen.getByRole("button", { name: "搜索配置" }));
+  expect(await screen.findByLabelText("主题关键词")).toHaveValue("ai");
+  fireEvent.change(screen.getByLabelText("主题关键词"), {
+    target: { value: "agent" }
+  });
   fireEvent.change(screen.getByLabelText("创建时间不早于"), {
     target: { value: "2026-06-15" }
   });
@@ -85,8 +92,9 @@ test("renders only the projects returned by the clicked GitHub search", async ()
       expect.objectContaining({
         method: "POST",
         body: JSON.stringify({
+          topic: "agent",
           created_since: "2026-06-15",
-          per_page: 100
+          per_page: 30
         })
       })
     );
@@ -107,8 +115,9 @@ test("uses cached results when the same GitHub search parameters are repeated", 
       data: {
         tools: [tool],
         query: {
+          topic: "ai",
           created_since: "2026-06-16",
-          per_page: 100,
+          per_page: 30,
           url: "https://api.github.com/search/repositories?q=AI+tool"
         }
       },
@@ -135,7 +144,7 @@ test("filters the current search result set without reading the database", async
       ok: true,
       json: async () => ({
         data: {
-          tools: [
+        tools: [
             tool,
             {
               ...tool,
@@ -149,8 +158,9 @@ test("filters the current search result set without reading the database", async
             }
           ],
           query: {
+            topic: "ai",
             created_since: "2026-06-16",
-            per_page: 100,
+            per_page: 30,
             url: "https://api.github.com/search/repositories?q=AI+tool"
           }
         },

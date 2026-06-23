@@ -1,3 +1,4 @@
+import os
 import unittest
 import tempfile
 from datetime import datetime, timedelta, timezone
@@ -330,7 +331,8 @@ class ApiContractTests(unittest.TestCase):
             query = parse_qs(urlsplit(payload["source"]["url"]).query)
             self.assertEqual(query["sort"], ["stars"])
             self.assertEqual(query["order"], ["desc"])
-            self.assertEqual(query["per_page"], ["100"])
+            self.assertEqual(query["per_page"], ["30"])
+            self.assertIn("topic:ai", query["q"][0])
             self.assertIn("created:>=", query["q"][0])
             self.assertEqual(payload["job"]["job_type"], "collect_source")
             self.assertEqual(payload["job"]["payload_reference"], "github-ai-tools")
@@ -342,7 +344,7 @@ class ApiContractTests(unittest.TestCase):
 
             response = client.post(
                 "/api/v1/trending-tools/collect",
-                json={"created_since": "2026-06-16", "per_page": 50},
+                json={"topic": "agent", "created_since": "2026-06-16", "per_page": 50},
             )
 
             self.assertEqual(response.status_code, 202)
@@ -350,7 +352,7 @@ class ApiContractTests(unittest.TestCase):
             query = parse_qs(urlsplit(source_url).query)
             self.assertEqual(
                 query["q"],
-                ["AI tool topic:ai created:>=2026-06-16"],
+                ["AI tool topic:agent created:>=2026-06-16"],
             )
             self.assertEqual(query["per_page"], ["50"])
 
@@ -391,21 +393,124 @@ class ApiContractTests(unittest.TestCase):
             with patch("hotspot_v2.web.fetch_json_payload", return_value=github_payload) as fetch_json:
                 response = client.post(
                     "/api/v1/trending-tools/search",
-                    json={"created_since": "2026-06-16", "per_page": 100},
+                    json={"topic": "agent", "created_since": "2026-06-16", "per_page": 100},
                 )
 
             self.assertEqual(response.status_code, 200)
             fetch_url = fetch_json.call_args.args[0]
             query = parse_qs(urlsplit(fetch_url).query)
-            self.assertEqual(query["q"], ["AI tool topic:ai created:>=2026-06-16"])
+            self.assertEqual(query["q"], ["AI tool topic:agent created:>=2026-06-16"])
             self.assertEqual(query["per_page"], ["100"])
             payload = response.json()["data"]
+            self.assertEqual(payload["query"]["topic"], "agent")
             self.assertEqual(payload["query"]["created_since"], "2026-06-16")
             self.assertEqual(payload["query"]["per_page"], 100)
             self.assertEqual(len(payload["tools"]), 1)
             self.assertEqual(payload["tools"][0]["fullName"], "example/ai-tool")
             self.assertEqual(payload["tools"][0]["stars"], 1200)
             self.assertEqual(V2Repository(db_path).list_candidate_signals(), [])
+
+    def test_trending_tools_search_translates_english_descriptions_with_configured_deepseek(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            db_path = Path(temp_dir) / "hotspot-v2.db"
+            repository = V2Repository(db_path)
+            repository.set_setting("deepseek_secret_reference", "env:DEEPSEEK_API_KEY")
+            repository.set_setting("research_model_id", "deepseek-chat")
+            client = TestClient(create_app(db_path))
+            github_payload = {
+                "items": [
+                    {
+                        "id": 101,
+                        "name": "ai-tool",
+                        "full_name": "example/ai-tool",
+                        "description": "A useful AI tool directory.",
+                        "html_url": "https://github.com/example/ai-tool",
+                        "stargazers_count": 1200,
+                        "forks_count": 88,
+                        "language": "TypeScript",
+                        "topics": ["ai-agents", "ai-directory"],
+                        "updated_at": "2026-06-22T12:00:00Z",
+                        "owner": {"avatar_url": "https://avatars.githubusercontent.com/u/1?v=4"},
+                    },
+                    {
+                        "id": 102,
+                        "name": "zh-tool",
+                        "full_name": "example/zh-tool",
+                        "description": "这是一个中文简介。",
+                        "html_url": "https://github.com/example/zh-tool",
+                        "stargazers_count": 500,
+                        "forks_count": 20,
+                        "language": "Python",
+                        "topics": ["agent"],
+                        "updated_at": "2026-06-22T12:00:00Z",
+                        "owner": {"avatar_url": "https://avatars.githubusercontent.com/u/2?v=4"},
+                    },
+                ]
+            }
+            translated = {
+                ("example/ai-tool", "A useful AI tool directory."): "一个实用的 AI 工具目录。",
+            }
+
+            with patch.dict(os.environ, {"DEEPSEEK_API_KEY": "test-key"}, clear=False):
+                with patch("hotspot_v2.web.fetch_json_payload", return_value=github_payload):
+                    with patch(
+                        "hotspot_v2.web.request_deepseek_description_translations",
+                        return_value=translated,
+                    ) as translate:
+                        response = client.post(
+                            "/api/v1/trending-tools/search",
+                            json={"topic": "ai", "created_since": "2026-06-16", "per_page": 100},
+                        )
+
+            self.assertEqual(response.status_code, 200)
+            payload = response.json()["data"]["tools"]
+            self.assertEqual(payload[0]["description"], "一个实用的 AI 工具目录。")
+            self.assertEqual(payload[1]["description"], "这是一个中文简介。")
+            translate.assert_called_once()
+
+    def test_deepseek_description_translation_parser_reads_json_response(self):
+        from hotspot_v2.web import request_deepseek_description_translations
+
+        entries = [
+            {
+                "id": 1,
+                "fullName": "example/ai-tool",
+                "description": "A useful AI tool directory.",
+            }
+        ]
+
+        class FakeResponse:
+            def raise_for_status(self):
+                return None
+
+            def json(self):
+                return {
+                    "choices": [
+                        {
+                            "message": {
+                                "content": (
+                                    '{"translations":[{"id":1,"text":"一个实用的 AI 工具目录。"}]}'
+                                )
+                            }
+                        }
+                    ]
+                }
+
+        with patch("hotspot_v2.web.httpx.post", return_value=FakeResponse()) as post:
+            translated = request_deepseek_description_translations(
+                entries,
+                api_key="test-key",
+                model_id="deepseek-chat",
+                timeout_seconds=30,
+            )
+
+        self.assertEqual(
+            translated,
+            {
+                ("example/ai-tool", "A useful AI tool directory."): "一个实用的 AI 工具目录。"
+            },
+        )
+        post.assert_called_once()
 
     def test_intelligence_topics_api_exposes_standalone_signal_topics(self):
         with tempfile.TemporaryDirectory() as temp_dir:
