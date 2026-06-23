@@ -1,20 +1,16 @@
-# AI Hotspot Intelligence Platform
+# AI Hot Tools
 
-## Active Development Direction
+当前项目已经收敛成一个单用途应用：搜索 GitHub 上最近创建的热门 AI 工具仓库，并用 DeepSeek 将英文简介翻译成中文。
 
-The default local path is now the v2 Operational Intelligence Loop. The legacy MVP has been retired as a runtime and survives only through migration backups and restore rehearsal:
+## Current Scope
 
-- [Active plan](PLAN.md)
-- [Active tasks](TASKS.md)
-- [V2 implementation contract](docs/implementation-contract-v2.md)
-- [Domain language](CONTEXT.md)
-- [Architecture decisions](docs/adr/)
+- 前端：一个 React 单页，展示热门工具卡片、搜索配置、搜索缓存。
+- 后端：FastAPI 提供 `trending-tools/search` 实时搜索接口。
+- 翻译：对英文仓库简介调用 DeepSeek，失败时回退原文。
 
-V2 uses Python 3.12, FastAPI, separate Worker and Scheduler processes, React with TypeScript, DeepSeek API, local embeddings, and a v2 SQLite schema. The default local commands below all target v2 and do not delete or migrate legacy data.
+## Local Development
 
-## Default Local Path
-
-Create or refresh the Python 3.12 environment:
+启动 Python 环境：
 
 ```powershell
 uv python install 3.12
@@ -22,7 +18,7 @@ uv venv .venv-v2 --python 3.12
 uv pip install --python .venv-v2\Scripts\python.exe fastapi uvicorn httpx
 ```
 
-Install and run the React application through the project wrapper, which keeps npm cache access inside the workspace:
+安装并运行前端：
 
 ```powershell
 .\scripts\npm-v2.ps1 --prefix frontend install
@@ -31,65 +27,24 @@ Install and run the React application through the project wrapper, which keeps n
 .\scripts\npm-v2.ps1 --prefix frontend test
 ```
 
-Start the default local development processes:
+启动本地服务：
 
 ```powershell
 .\scripts\dev-web.ps1
-.\scripts\dev-worker.ps1
-.\scripts\dev-scheduler.ps1
 .\scripts\dev-frontend.ps1
 ```
 
-Run the v2 Python tests:
+## Testing
+
+运行 Python 测试：
 
 ```powershell
 .\.venv-v2\Scripts\python.exe -m unittest discover -s tests_v2 -v
 ```
 
-Run the migration dry-run, execution, and restore rehearsal commands:
+运行前端测试和构建：
 
 ```powershell
-.\.venv-v2\Scripts\python.exe -m hotspot_v2.migration dry-run --legacy-db var\hotspot.db --v2-db var\hotspot-v2.db
-.\.venv-v2\Scripts\python.exe -m hotspot_v2.migration execute --legacy-db var\hotspot.db --v2-db var\hotspot-v2.db --backup-dir var\migration-backups
-.\.venv-v2\Scripts\python.exe -m hotspot_v2.migration restore --backup-path var\migration-backups\hotspot-backup.db --restore-path var\restored-hotspot.db
+.\scripts\npm-v2.ps1 --prefix frontend test
+.\scripts\npm-v2.ps1 --prefix frontend run build
 ```
-
-Run the current final gate locally:
-
-```powershell
-.\scripts\run-final-gate.ps1
-```
-
-Include the limited real-call smoke test in the same gate run:
-
-```powershell
-.\scripts\run-final-gate.ps1 -IncludeRealSmoke -EnvFile ".env" -EnvVarName "api_key" -ModelId "deepseek-v4-flash"
-```
-
-Run the deterministic brief smoke test through the full v2 path:
-
-```powershell
-.\.venv-v2\Scripts\python.exe -m unittest tests_v2.test_briefs -v
-```
-
-Run the limited real GitHub Changelog + DeepSeek smoke test only when you intentionally want a real-source, real-provider check:
-
-```powershell
-.\scripts\run-real-brief-smoke.ps1 -ApiKey "<deepseek-api-key>"
-```
-
-Or use a local secret file without placing the key in the current shell environment:
-
-```powershell
-.\scripts\run-real-brief-smoke.ps1 -SecretFile "C:\path\to\deepseek.key"
-```
-
-Or read the key directly from a local `.env` file:
-
-```powershell
-.\scripts\run-real-brief-smoke.ps1 -EnvFile ".env" -EnvVarName "api_key" -ModelId "deepseek-v4-flash"
-```
-
-## Legacy Runtime Retired
-
-The legacy WSGI MVP runtime has been retired after migration audit and backup confirmation. Legacy backups are still produced by the migration workflow, and restore rehearsal is covered by the v2 migration tests rather than a separately runnable legacy server.
