@@ -1,0 +1,3 @@
+# DeepSeek Research With Local Embeddings
+
+DeepSeek API is the first real provider for evidence-constrained research judgment and writing, accessed through a compatible API client with configurable model identifiers and structured-output validation. Because DeepSeek does not currently expose an embedding API, CPU-capable multilingual embeddings run locally for similarity candidate generation, and each stored vector records its embedding model and version so vectors can be rebuilt when the model changes. Embedding failure degrades to deterministic URL, entity, and title matching without blocking collection or brief generation.
