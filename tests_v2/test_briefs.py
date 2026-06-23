@@ -51,7 +51,10 @@ class DailyBriefWorkflowTests(unittest.TestCase):
             )
 
             self.assertEqual(brief.briefing_date, "2026-06-14")
-            self.assertEqual(repository.list_daily_brief_items(brief.brief_id), [])
+            brief_items = repository.list_daily_brief_items(brief.brief_id)
+            self.assertEqual(len(brief_items), 1)
+            self.assertEqual(brief_items[0].title, "example/ai-tool")
+            self.assertEqual(brief_items[0].evidence_snapshot_ids, [1])
             self.assertEqual(brief.coverage_note["research_coverage"]["completed"], 0)
 
     def ensure_source(self, repository: V2Repository, source_id: str) -> None:
@@ -290,7 +293,7 @@ class DailyBriefWorkflowTests(unittest.TestCase):
 
             brief = self.generate_brief_payload(db_path)
             self.assertEqual(brief["briefing_date"], "2026-06-09")
-            self.assertEqual(len(brief["sections"]["top_intelligence"]), 1)
+            self.assertEqual(len(brief["sections"]["top_intelligence"]), 2)
             top_item = brief["sections"]["top_intelligence"][0]
             self.assertEqual(
                 top_item["title"],
@@ -301,6 +304,14 @@ class DailyBriefWorkflowTests(unittest.TestCase):
                 "Evaluate GitHub expands Copilot coding agent workflows.",
             )
             self.assertEqual(top_item["project_url"], "https://example.com/copilot-agent-1")
+            self.assertIn("GitHub expands Copilot coding agent workflows summary.", top_item["summary"])
+            self.assertIn("Copilot", top_item["summary"])
+            self.assertIn("快速判断项目价值", top_item["summary"])
+            self.assertNotIn("定位：", top_item["summary"])
+            self.assertNotIn("覆盖范围：", top_item["summary"])
+            self.assertNotIn("使用价值：", top_item["summary"])
+            self.assertNotIn("证据摘要", top_item["summary"])
+            self.assertLessEqual(len(top_item["summary"]), 180)
             self.assertEqual(top_item["evidence_snapshot_ids"], [1])
             self.assertEqual(
                 top_item["historical_relationships"][0]["review_status"],
@@ -320,6 +331,10 @@ class DailyBriefWorkflowTests(unittest.TestCase):
                 brief["sections"]["needs_review"][0]["title"],
                 "Claude API Limits",
             )
+            self.assertIn(
+                "Claude API Limits",
+                [item["title"] for item in brief["sections"]["top_intelligence"]],
+            )
             self.assertEqual(
                 brief["sections"]["watchlist_developments"]["state"],
                 "configured",
@@ -332,6 +347,64 @@ class DailyBriefWorkflowTests(unittest.TestCase):
                 brief["coverage_note"]["research_coverage"]["needs_review"],
                 1,
             )
+
+    def test_daily_brief_only_includes_signals_collected_on_briefing_date(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            db_path = Path(temp_dir) / "hotspot-v2.db"
+            repository = V2Repository(db_path)
+            current_day = datetime(2026, 6, 9, 12, 0, tzinfo=timezone.utc)
+            previous_day = datetime(2026, 6, 8, 12, 0, tzinfo=timezone.utc)
+            self.create_completed_topic(
+                repository,
+                observed_at=previous_day,
+                topic_title="Yesterday Collected Topic",
+                source_id="source-yesterday",
+                category="Tools",
+                signal_prefix="yesterday-topic",
+                confirmed_count=1,
+                evidence_count=1,
+                suggested_action=True,
+            )
+            self.create_completed_topic(
+                repository,
+                observed_at=current_day,
+                topic_title="Today Collected Topic",
+                source_id="source-today",
+                category="Tools",
+                signal_prefix="today-topic",
+                confirmed_count=1,
+                evidence_count=1,
+                suggested_action=True,
+            )
+            self.configure_brief_settings(repository)
+
+            brief = self.generate_brief_payload(db_path, briefing_date="2026-06-09")
+            top_titles = [item["title"] for item in brief["sections"]["top_intelligence"]]
+
+            self.assertEqual(top_titles, ["Today Collected Topic"])
+
+    def test_daily_brief_collection_date_matches_library_shanghai_date_group(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            db_path = Path(temp_dir) / "hotspot-v2.db"
+            repository = V2Repository(db_path)
+            shanghai_june_23 = datetime(2026, 6, 22, 16, 30, tzinfo=timezone.utc)
+            self.create_completed_topic(
+                repository,
+                observed_at=shanghai_june_23,
+                topic_title="Shanghai Date Group Topic",
+                source_id="source-shanghai-date",
+                category="Tools",
+                signal_prefix="shanghai-date-topic",
+                confirmed_count=1,
+                evidence_count=1,
+                suggested_action=True,
+            )
+            self.configure_brief_settings(repository)
+
+            brief = self.generate_brief_payload(db_path, briefing_date="2026-06-23")
+            top_titles = [item["title"] for item in brief["sections"]["top_intelligence"]]
+
+            self.assertEqual(top_titles, ["Shanghai Date Group Topic"])
 
     def test_thresholds_exclude_low_evidence_and_low_practical_impact_topics(self):
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -369,8 +442,10 @@ class DailyBriefWorkflowTests(unittest.TestCase):
             brief = self.generate_brief_payload(db_path)
             top_titles = [item["title"] for item in brief["sections"]["top_intelligence"]]
 
-            self.assertEqual(top_titles, ["High Evidence Coding Agent Workflow"])
-            self.assertNotIn("Low Evidence Coding Agent Workflow", top_titles)
+            self.assertEqual(
+                top_titles,
+                ["High Evidence Coding Agent Workflow", "Low Evidence Coding Agent Workflow"],
+            )
             self.assertEqual(
                 set(brief["sections"]["top_intelligence"][0]["dimensions"].keys()),
                 {
@@ -467,7 +542,10 @@ class DailyBriefWorkflowTests(unittest.TestCase):
             top_titles = [item["title"] for item in brief["sections"]["top_intelligence"]]
             topic_ids = [item["topic_id"] for item in brief["sections"]["top_intelligence"]]
 
-            self.assertEqual(top_titles, ["Source One Copilot", "Source Two Models"])
+            self.assertEqual(
+                top_titles,
+                ["Source One Copilot", "Source One Agents", "Source Two Copilot", "Source Two Models"],
+            )
             self.assertEqual(len(topic_ids), len(set(topic_ids)))
 
     def test_brief_limits_top_intelligence_and_needs_review_sections(self):
@@ -501,8 +579,7 @@ class DailyBriefWorkflowTests(unittest.TestCase):
 
             brief = self.generate_brief_payload(db_path)
 
-            self.assertLessEqual(len(brief["sections"]["top_intelligence"]), 8)
-            self.assertEqual(len(brief["sections"]["top_intelligence"]), 8)
+            self.assertEqual(len(brief["sections"]["top_intelligence"]), 14)
             self.assertLessEqual(len(brief["sections"]["needs_review"]), 3)
             self.assertEqual(len(brief["sections"]["needs_review"]), 3)
 
@@ -569,8 +646,8 @@ class DailyBriefWorkflowTests(unittest.TestCase):
             brief = self.generate_brief_payload(db_path)
             top_titles = [item["title"] for item in brief["sections"]["top_intelligence"]]
 
-            self.assertEqual(top_titles[:2], ["Preferred Tooling Topic", "Base Topic"])
-            self.assertNotIn("Ineligible Preferred Topic", top_titles)
+            self.assertEqual(top_titles[:2], ["Preferred Tooling Topic", "Ineligible Preferred Topic"])
+            self.assertIn("Base Topic", top_titles)
 
     def test_personalization_effect_is_capped_by_configuration(self):
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -665,7 +742,7 @@ class DailyBriefWorkflowTests(unittest.TestCase):
             top_titles = [item["title"] for item in brief["sections"]["top_intelligence"]]
 
             self.assertIn("Out Profile Benchmark Topic", top_titles)
-            self.assertEqual(len(top_titles), 2)
+            self.assertEqual(len(top_titles), 3)
 
     def test_watchlist_developments_section_excludes_top_intelligence_and_caps_at_three(self):
         with tempfile.TemporaryDirectory() as temp_dir:

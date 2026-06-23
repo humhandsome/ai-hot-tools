@@ -70,6 +70,18 @@ class ResearchPromptTests(unittest.TestCase):
         self.assertIn("所有面向用户的文本字段必须使用简体中文", payload["language_requirements"])
 
 
+        self.assertIn("summary_requirements", payload)
+        self.assertTrue(
+            any("项目定位" in requirement for requirement in payload["summary_requirements"])
+        )
+        self.assertTrue(
+            any("覆盖范围" in requirement for requirement in payload["summary_requirements"])
+        )
+        self.assertTrue(
+            any("不要使用" in requirement for requirement in payload["summary_requirements"])
+        )
+
+
 class InvalidEvidenceResearchProvider:
     provider_name = "fixture"
     credential_status = "not_required"

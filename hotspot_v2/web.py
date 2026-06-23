@@ -1,17 +1,19 @@
 from typing import Literal
 from pathlib import Path
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
+from urllib.parse import urlencode
 from uuid import uuid4
 
-from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi import Body, FastAPI, HTTPException, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from pydantic import BaseModel, field_validator
+from pydantic import BaseModel, Field, field_validator
 
 from hotspot_v2.briefs import enqueue_daily_brief
+from hotspot_v2.collection import fetch_json_payload
 from hotspot_v2.contracts import ErrorBody, ErrorResponse, PaginationMeta, SuccessResponse
 from hotspot_v2.deep_dives import enqueue_deep_dive
 from hotspot_v2.developments import EligibilityDecision, evaluate_briefing_eligibility
@@ -23,6 +25,11 @@ from hotspot_v2.research import (
     resolve_secret_reference,
     SecretResolutionError,
 )
+
+
+TRENDING_AI_TOOLS_SOURCE_ID = "github-ai-tools"
+TRENDING_AI_TOOLS_SOURCE_NAME = "GitHub AI Tools"
+TRENDING_AI_TOOLS_QUERY = "AI tool topic:ai"
 
 
 class EnqueueJobRequest(BaseModel):
@@ -75,6 +82,16 @@ class CreateDailyBriefRequest(BaseModel):
 class CreateDeepDiveRequest(BaseModel):
     topic_id: int
     query: str
+
+
+class CollectTrendingToolsRequest(BaseModel):
+    created_since: date | None = None
+    per_page: int = Field(default=100, ge=1, le=100)
+
+
+class SearchTrendingToolsRequest(BaseModel):
+    created_since: date | None = None
+    per_page: int = Field(default=100, ge=1, le=100)
 
 
 class CreateWatchlistEntryRequest(BaseModel):
@@ -311,6 +328,160 @@ def serialize_source(source) -> dict[str, object]:
     payload.pop("secret_reference", None)
     payload["secret_status"] = secret_status
     return payload
+
+
+def serialize_trending_tool(repository: V2Repository, signal: CandidateSignal) -> dict[str, object]:
+    snapshots = repository.list_source_snapshots(signal.signal_id)
+    latest_snapshot = snapshots[-1] if snapshots else None
+    adoption = latest_snapshot.adoption_signals if latest_snapshot is not None else {}
+    full_name = signal.title.strip()
+    name = full_name.split("/", 1)[1] if "/" in full_name else full_name
+    topics = [
+        category
+        for category in signal.categories
+        if category.lower() not in {"github repository", "repository"}
+    ]
+    excerpt = latest_snapshot.excerpt if latest_snapshot is not None else ""
+    return {
+        "id": signal.signal_id,
+        "name": name,
+        "fullName": full_name,
+        "description": extract_github_repository_description(excerpt),
+        "url": signal.canonical_url,
+        "stars": int(adoption.get("stars") or 0),
+        "forks": int(adoption.get("forks") or 0),
+        "language": extract_github_repository_language(excerpt),
+        "topics": topics,
+        "ownerAvatar": github_owner_avatar_url(signal.canonical_url, full_name),
+        "updatedAt": (
+            adoption.get("updated_at")
+            or (signal.published_at.isoformat() if signal.published_at else None)
+            or (latest_snapshot.observed_at.isoformat() if latest_snapshot is not None else None)
+            or signal.first_observed_at.isoformat()
+        ),
+        "collectedAt": signal.first_observed_at.isoformat(),
+    }
+
+
+def serialize_github_repository_tool(
+    repository_item: dict,
+    *,
+    rank: int,
+    collected_at: datetime,
+) -> dict[str, object]:
+    full_name = str(repository_item.get("full_name") or repository_item.get("html_url") or "")
+    name = str(repository_item.get("name") or (full_name.split("/", 1)[1] if "/" in full_name else full_name))
+    owner = repository_item.get("owner") if isinstance(repository_item.get("owner"), dict) else {}
+    return {
+        "id": int(repository_item.get("id") or rank),
+        "name": name,
+        "fullName": full_name,
+        "description": str(repository_item.get("description") or ""),
+        "url": str(repository_item.get("html_url") or ""),
+        "stars": int(repository_item.get("stargazers_count") or 0),
+        "forks": int(repository_item.get("forks_count") or 0),
+        "language": repository_item.get("language"),
+        "topics": list(repository_item.get("topics") or []),
+        "ownerAvatar": str(owner.get("avatar_url") or github_owner_avatar_url(str(repository_item.get("html_url") or ""), full_name)),
+        "updatedAt": str(repository_item.get("updated_at") or collected_at.isoformat()),
+        "collectedAt": collected_at.isoformat(),
+    }
+
+
+def extract_github_repository_description(excerpt: str) -> str:
+    text = " ".join(str(excerpt or "").split())
+    if " Language:" in text:
+        text = text.split(" Language:", 1)[0]
+    if " Topics:" in text:
+        text = text.split(" Topics:", 1)[0]
+    return text
+
+
+def extract_github_repository_language(excerpt: str) -> str | None:
+    text = " ".join(str(excerpt or "").split())
+    marker = "Language:"
+    if marker not in text:
+        return None
+    language = text.split(marker, 1)[1]
+    if " Topics:" in language:
+        language = language.split(" Topics:", 1)[0]
+    language = language.strip()
+    return language or None
+
+
+def github_owner_avatar_url(canonical_url: str, full_name: str) -> str:
+    owner = ""
+    if "github.com/" in canonical_url:
+        owner = canonical_url.split("github.com/", 1)[1].split("/", 1)[0]
+    if not owner and "/" in full_name:
+        owner = full_name.split("/", 1)[0]
+    if not owner:
+        return "https://github.githubassets.com/images/modules/logos_page/GitHub-Mark.png"
+    return f"https://github.com/{owner}.png?size=96"
+
+
+def default_trending_created_since(now: datetime | None = None) -> date:
+    effective_now = now or datetime.now(timezone.utc)
+    return effective_now.astimezone(timezone.utc).date() - timedelta(days=7)
+
+
+def build_trending_ai_tools_source_url(*, created_since: date, per_page: int) -> str:
+    query = f"{TRENDING_AI_TOOLS_QUERY} created:>={created_since.isoformat()}"
+    return "https://api.github.com/search/repositories?" + urlencode(
+        {
+            "q": query,
+            "sort": "stars",
+            "order": "desc",
+            "per_page": per_page,
+        }
+    )
+
+
+def search_github_trending_tools(*, created_since: date, per_page: int) -> list[dict[str, object]]:
+    source_url = build_trending_ai_tools_source_url(
+        created_since=created_since,
+        per_page=per_page,
+    )
+    payload = fetch_json_payload(
+        source_url,
+        headers={
+            "Accept": "application/vnd.github+json",
+            "User-Agent": "operational-intelligence-loop",
+            "X-GitHub-Api-Version": "2022-11-28",
+        },
+    )
+    if not isinstance(payload, dict) or not isinstance(payload.get("items"), list):
+        raise ValueError("Unsupported GitHub repository search payload shape.")
+    collected_at = datetime.now(timezone.utc)
+    return [
+        serialize_github_repository_tool(repository_item, rank=index, collected_at=collected_at)
+        for index, repository_item in enumerate(payload["items"], start=1)
+        if isinstance(repository_item, dict)
+    ]
+
+
+def list_trending_tool_signals(repository: V2Repository) -> list[CandidateSignal]:
+    github_search_source_ids = {
+        source.source_id
+        for source in repository.list_sources()
+        if source.kind == "github_search"
+    }
+    signals = [
+        signal
+        for signal in repository.list_candidate_signals()
+        if signal.source_id in github_search_source_ids
+        and "github.com/" in signal.canonical_url
+    ]
+
+    def sort_key(signal: CandidateSignal) -> tuple[int, int, str]:
+        snapshots = repository.list_source_snapshots(signal.signal_id)
+        latest_snapshot = snapshots[-1] if snapshots else None
+        adoption = latest_snapshot.adoption_signals if latest_snapshot is not None else {}
+        rank = int(adoption.get("rank") or 999_999)
+        stars = int(adoption.get("stars") or 0)
+        return (rank, -stars, signal.first_observed_at.isoformat())
+
+    return sorted(signals, key=sort_key)
 
 
 def serialize_deep_dive(deep_dive) -> dict[str, object]:
@@ -641,6 +812,85 @@ def create_app(db_path: str | Path = "var/hotspot-v2.db") -> FastAPI:
             created_at=datetime.now(timezone.utc),
         )
         return SuccessResponse(data=job.model_dump(mode="json"))
+
+    @app.get("/api/v1/trending-tools", response_model=SuccessResponse)
+    def list_trending_tools(
+        limit: int = Query(default=40, ge=1, le=100),
+    ) -> SuccessResponse:
+        tools = [
+            serialize_trending_tool(repository, signal)
+            for signal in list_trending_tool_signals(repository)[:limit]
+        ]
+        return SuccessResponse(data=tools)
+
+    @app.post("/api/v1/trending-tools/search", response_model=SuccessResponse)
+    def search_trending_tools(
+        request: SearchTrendingToolsRequest | None = Body(default=None),
+    ) -> SuccessResponse:
+        search_config = request or SearchTrendingToolsRequest()
+        created_since = search_config.created_since or default_trending_created_since()
+        try:
+            tools = search_github_trending_tools(
+                created_since=created_since,
+                per_page=search_config.per_page,
+            )
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+        return SuccessResponse(
+            data={
+                "tools": tools,
+                "query": {
+                    "created_since": created_since.isoformat(),
+                    "per_page": search_config.per_page,
+                    "url": build_trending_ai_tools_source_url(
+                        created_since=created_since,
+                        per_page=search_config.per_page,
+                    ),
+                },
+            }
+        )
+
+    @app.post(
+        "/api/v1/trending-tools/collect",
+        response_model=SuccessResponse,
+        status_code=202,
+    )
+    def collect_trending_tools(
+        request: CollectTrendingToolsRequest | None = Body(default=None),
+    ) -> SuccessResponse:
+        collect_config = request or CollectTrendingToolsRequest()
+        created_since = collect_config.created_since or default_trending_created_since()
+        source_url = build_trending_ai_tools_source_url(
+            created_since=created_since,
+            per_page=collect_config.per_page,
+        )
+        try:
+            source = repository.get_source(TRENDING_AI_TOOLS_SOURCE_ID)
+            source = repository.update_source(
+                source.source_id,
+                name=TRENDING_AI_TOOLS_SOURCE_NAME,
+                url=source_url,
+                enabled=True,
+            )
+        except KeyError:
+            source = repository.create_source(
+                TRENDING_AI_TOOLS_SOURCE_ID,
+                TRENDING_AI_TOOLS_SOURCE_NAME,
+                "github_search",
+                source_url,
+            )
+        job = job_queue.enqueue(
+            job_type="collect_source",
+            payload_reference=source.source_id,
+            idempotency_key=f"manual-collect:{source.source_id}:{uuid4()}",
+            created_at=datetime.now(timezone.utc),
+        )
+        return SuccessResponse(
+            data={
+                "source": serialize_source(source),
+                "job": job.model_dump(mode="json"),
+            }
+        )
 
     @app.get("/api/v1/candidate-signals", response_model=SuccessResponse)
     def list_candidate_signals() -> SuccessResponse:

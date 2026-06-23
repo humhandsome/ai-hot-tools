@@ -1,9 +1,10 @@
-from datetime import datetime
+from datetime import date, datetime, timedelta, timezone
 from uuid import uuid4
 
-from hotspot_v2.developments import evaluate_briefing_eligibility
 from hotspot_v2.jobs import JobQueue
 from hotspot_v2.persistence import V2Repository, require_utc
+
+COLLECTION_TIMEZONE = timezone(timedelta(hours=8))
 
 
 def read_setting(repository: V2Repository, key: str, default: object) -> object:
@@ -37,17 +38,12 @@ def generate_daily_brief(
     now: datetime,
 ):
     require_utc(now, "now")
-    evidence_threshold = float(read_setting(repository, "brief_min_evidence_strength", 0.2))
-    practical_threshold = float(read_setting(repository, "brief_min_practical_impact", 0.2))
+    briefing_day = date.fromisoformat(briefing_date)
     needs_review_limit = int(read_setting(repository, "brief_needs_review_limit", 3))
     window_hours = int(read_setting(repository, "briefing_window_hours", 48))
     watchlist_max_boost = float(read_setting(repository, "watchlist_max_boost", 0.5))
     feedback_max_effect = float(read_setting(repository, "feedback_max_effect", 0.5))
     interest_profile_max_boost = float(read_setting(repository, "interest_profile_max_boost", 0.35))
-    exploration_capacity = int(read_setting(repository, "exploration_capacity", 0))
-    exploration_base_rank_threshold = float(
-        read_setting(repository, "exploration_base_rank_threshold", 3.0)
-    )
     interest_profile_terms = [
         str(term).strip().lower()
         for term in read_setting(
@@ -65,10 +61,17 @@ def generate_daily_brief(
     )
 
     topic_snapshots = [
-        build_topic_snapshot(repository, topic.topic_id, now=now, window_hours=window_hours)
+        build_topic_snapshot(
+            repository,
+            topic.topic_id,
+            briefing_day=briefing_day,
+            now=now,
+            window_hours=window_hours,
+        )
         for topic in repository.list_intelligence_topics()
         if repository.list_topic_relationships(topic_id=topic.topic_id)
     ]
+    topic_snapshots = [topic for topic in topic_snapshots if topic is not None]
     topic_snapshots = [
         apply_personalization(
             topic,
@@ -80,35 +83,14 @@ def generate_daily_brief(
         )
         for topic in topic_snapshots
     ]
-    eligible_top = [
+    collected_top = [
         topic
         for topic in topic_snapshots
-        if topic["research_status"] == "completed"
-        and topic["eligible"]
-        and topic["dimensions"]["evidence_strength"] >= evidence_threshold
-        and topic["dimensions"]["practical_impact"] >= practical_threshold
+        if topic["eligible"]
     ]
-    top_limit = int(
-        read_setting(repository, "brief_top_intelligence_limit", max(len(eligible_top), 1))
-    )
-    source_cap = int(read_setting(repository, "brief_source_cap", max(len(eligible_top), 1)))
-    category_cap = int(
-        read_setting(repository, "brief_category_cap", max(len(eligible_top), 1))
-    )
+    eligible_top = collected_top
     eligible_top.sort(key=lambda topic: topic["personalized_rank_score"], reverse=True)
-    top_items = apply_diversity_caps(
-        eligible_top,
-        limit=top_limit,
-        source_cap=source_cap,
-        category_cap=category_cap,
-    )
-    top_items = apply_exploration_capacity(
-        top_items,
-        eligible_top=eligible_top,
-        limit=top_limit,
-        exploration_capacity=exploration_capacity,
-        exploration_base_rank_threshold=exploration_base_rank_threshold,
-    )
+    top_items = eligible_top
 
     needs_review = [
         topic
@@ -206,11 +188,19 @@ def build_topic_snapshot(
     repository: V2Repository,
     topic_id: int,
     *,
+    briefing_day: date,
     now: datetime,
     window_hours: int,
-) -> dict:
+) -> dict | None:
     topic = next(topic for topic in repository.list_intelligence_topics() if topic.topic_id == topic_id)
-    relationships = repository.list_topic_relationships(topic_id=topic_id)
+    all_relationships = repository.list_topic_relationships(topic_id=topic_id)
+    relationships = [
+        relationship
+        for relationship in all_relationships
+        if signal_collected_on_date(repository, relationship.signal_id, briefing_day)
+    ]
+    if not relationships:
+        return None
     research_runs = repository.list_research_runs(topic_id=topic_id)
     latest_run = research_runs[-1] if research_runs else None
     conclusions = (
@@ -220,21 +210,30 @@ def build_topic_snapshot(
     )
     conclusion = conclusions[-1] if conclusions else None
     signals = [repository.get_candidate_signal(relationship.signal_id) for relationship in relationships]
-    signal_eligibility = [
-        evaluate_briefing_eligibility(
-            repository,
-            signal.signal_id,
-            now=now,
-            window_hours=window_hours,
-        )
+    collected_snapshot_ids = snapshot_ids_observed_on_collection_date(
+        repository,
+        [signal.signal_id for signal in signals],
+        briefing_day,
+    )
+    latest_effective_at = max(
+        snapshot.observed_at
         for signal in signals
-    ]
-    latest_effective_at = max(decision.effective_at for decision in signal_eligibility)
+        for snapshot in repository.list_source_snapshots(signal.signal_id)
+        if collection_date_key(snapshot.observed_at) == briefing_day
+    )
     confirmed_count = len([relationship for relationship in relationships if relationship.review_status == "confirmed"])
     deterministic_facts = latest_run.deterministic_facts if latest_run is not None else []
-    evidence_count = len(conclusion.evidence_snapshot_ids) if conclusion is not None else sum(
-        len(fact["evidence_snapshot_ids"]) for fact in deterministic_facts
+    facts = conclusion.facts if conclusion is not None else deterministic_facts
+    facts = filter_facts_to_evidence_ids(facts, collected_snapshot_ids)
+    if not facts:
+        facts = build_collected_signal_facts(repository, signals, briefing_day)
+    evidence_snapshot_ids = filter_evidence_ids(
+        conclusion.evidence_snapshot_ids if conclusion is not None else flatten_evidence_ids(deterministic_facts),
+        collected_snapshot_ids,
     )
+    if not evidence_snapshot_ids:
+        evidence_snapshot_ids = sorted(collected_snapshot_ids)
+    evidence_count = len(evidence_snapshot_ids)
     practical_impact = round(
         min(
             1.0,
@@ -266,19 +265,26 @@ def build_topic_snapshot(
         ],
         key=lambda development: (development.occurred_at, development.development_id),
     )
+    summary = build_brief_item_summary(
+        title=conclusion.title if conclusion is not None else topic.title,
+        base_summary=(
+            conclusion.summary
+            if conclusion is not None
+            else summarize_collected_signal_excerpt(repository, signals, briefing_day)
+        ),
+        signals=signals,
+    )
     return {
         "topic_id": topic.topic_id,
         "topic_title": topic.title,
         "research_status": latest_run.status if latest_run is not None else "not_started",
         "conclusion_id": conclusion.conclusion_id if conclusion is not None else None,
         "title": conclusion.title if conclusion is not None else topic.title,
-        "summary": conclusion.summary if conclusion is not None else "",
+        "summary": summary,
         "confidence_level": conclusion.confidence_level if conclusion is not None else None,
         "suggested_action": conclusion.suggested_action if conclusion is not None else None,
-        "evidence_snapshot_ids": (
-            conclusion.evidence_snapshot_ids if conclusion is not None else flatten_evidence_ids(deterministic_facts)
-        ),
-        "facts": conclusion.facts if conclusion is not None else deterministic_facts,
+        "evidence_snapshot_ids": evidence_snapshot_ids,
+        "facts": facts,
         "dimensions": dimensions,
         "historical_relationships": [
             {
@@ -295,13 +301,172 @@ def build_topic_snapshot(
         "base_rank_score": round(sum(dimensions.values()), 2),
         "source_id": first_signal.source_id,
         "category": first_signal.categories[0] if first_signal.categories else "uncategorized",
-        "eligible": any(decision.eligible for decision in signal_eligibility),
+        "eligible": True,
         "priority": {
             "score": latest_run.priority_score if latest_run is not None else None,
             "threshold": latest_run.priority_threshold if latest_run is not None else None,
         },
         "latest_development": developments[-1] if developments else None,
     }
+
+
+def build_brief_item_summary(
+    *,
+    title: str,
+    base_summary: str,
+    signals: list,
+) -> str:
+    category_names = unique_non_empty(
+        category
+        for signal in signals
+        for category in signal.categories
+    )
+    positioning = summarize_positioning(base_summary, fallback=title)
+    coverage = summarize_coverage(category_names)
+    value = summarize_project_value(category_names)
+    return trim_summary(f"{positioning} {coverage} {value}", max_chars=180)
+
+
+def summarize_collected_signal_excerpt(
+    repository: V2Repository,
+    signals: list,
+    briefing_day: date,
+) -> str:
+    excerpts = unique_non_empty(
+        snapshot.excerpt
+        for signal in signals
+        for snapshot in repository.list_source_snapshots(signal.signal_id)
+        if collection_date_key(snapshot.observed_at) == briefing_day
+    )
+    return excerpts[0] if excerpts else ""
+
+
+def summarize_positioning(base_summary: str, *, fallback: str) -> str:
+    text = extract_positioning_text(base_summary) or fallback
+    return normalize_sentence(trim_summary(text, max_chars=86))
+
+
+def extract_positioning_text(value: str | None) -> str:
+    text = " ".join(str(value or "").split())
+    if not text:
+        return ""
+    start_marker = "定位："
+    stop_markers = ["覆盖范围：", "使用价值：", "证据摘要包括："]
+    if start_marker in text:
+        text = text.split(start_marker, 1)[1]
+    for marker in stop_markers:
+        if marker in text:
+            text = text.split(marker, 1)[0]
+    return text.strip()
+
+
+def summarize_coverage(category_names: list[str]) -> str:
+    categories = [
+        category
+        for category in category_names
+        if category.lower() not in {"github repository", "repository", "uncategorized"}
+    ]
+    if not categories:
+        return "主要覆盖相关 AI 工具、资源与工作流主题。"
+    return f"主要覆盖 {'、'.join(categories[:5])} 等主题。"
+
+
+def summarize_project_value(category_names: list[str]) -> str:
+    lowered = {category.lower() for category in category_names}
+    if {"ai-directory", "ai-tools", "ai-software"} & lowered:
+        return "适合开发者、产品和运营快速做工具检索、竞品浏览与资源筛选。"
+    if {"agent-skills", "ai-agents", "mcp"} & lowered:
+        return "适合开发者快速查找 Agent、MCP 与工作流资源，并作为选型或集成的初筛入口。"
+    return "适合快速判断项目价值、筛选同类资源，并决定是否进入试用、集成或竞品调研。"
+
+
+def trim_summary(value: str, *, max_chars: int) -> str:
+    text = " ".join(str(value or "").split())
+    if len(text) <= max_chars:
+        return text
+    return text[:max_chars].rstrip("，、；;,. ") + "。"
+
+
+def unique_non_empty(values) -> list[str]:
+    seen: set[str] = set()
+    result: list[str] = []
+    for value in values:
+        text = str(value).strip()
+        if not text or text in seen:
+            continue
+        seen.add(text)
+        result.append(text)
+    return result
+
+
+def normalize_sentence(value: str | None) -> str:
+    text = " ".join(str(value or "").split())
+    if not text:
+        return ""
+    if text.endswith(("。", ".", "！", "!", "？", "?")):
+        return text
+    return f"{text}。"
+
+
+def signal_collected_on_date(
+    repository: V2Repository,
+    signal_id: int,
+    target_date: date,
+) -> bool:
+    signal = repository.get_candidate_signal(signal_id)
+    return collection_date_key(signal.first_observed_at) == target_date
+
+
+def snapshot_ids_observed_on_collection_date(
+    repository: V2Repository,
+    signal_ids: list[int],
+    target_date: date,
+) -> set[int]:
+    return {
+        snapshot.snapshot_id
+        for signal_id in signal_ids
+        for snapshot in repository.list_source_snapshots(signal_id)
+        if collection_date_key(snapshot.observed_at) == target_date
+    }
+
+
+def build_collected_signal_facts(
+    repository: V2Repository,
+    signals: list,
+    target_date: date,
+) -> list[dict]:
+    return [
+        {
+            "statement": snapshot.excerpt or signal.title,
+            "evidence_snapshot_ids": [snapshot.snapshot_id],
+        }
+        for signal in signals
+        for snapshot in repository.list_source_snapshots(signal.signal_id)
+        if collection_date_key(snapshot.observed_at) == target_date
+    ]
+
+
+def collection_date_key(value: datetime) -> date:
+    return value.astimezone(COLLECTION_TIMEZONE).date()
+
+
+def filter_evidence_ids(evidence_ids: list[int], allowed_ids: set[int]) -> list[int]:
+    return [evidence_id for evidence_id in evidence_ids if evidence_id in allowed_ids]
+
+
+def filter_facts_to_evidence_ids(facts: list[dict], allowed_ids: set[int]) -> list[dict]:
+    filtered_facts: list[dict] = []
+    for fact in facts:
+        evidence_ids = filter_evidence_ids(
+            list(fact.get("evidence_snapshot_ids", [])),
+            allowed_ids,
+        )
+        if not evidence_ids:
+            continue
+        filtered_fact = dict(fact)
+        filtered_fact["evidence_snapshot_ids"] = evidence_ids
+        filtered_facts.append(filtered_fact)
+    return filtered_facts
 
 
 def flatten_evidence_ids(facts: list[dict]) -> list[int]:

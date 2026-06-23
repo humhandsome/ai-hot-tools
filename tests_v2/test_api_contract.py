@@ -2,6 +2,8 @@ import unittest
 import tempfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
+from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 
@@ -248,6 +250,162 @@ class ApiContractTests(unittest.TestCase):
                 "configured threshold is 10",
                 payload["data"]["developments"][0]["reason"],
             )
+
+    def test_trending_tools_api_maps_github_search_signals_to_frontend_cards(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            db_path = Path(temp_dir) / "hotspot-v2.db"
+            repository = V2Repository(db_path)
+            repository.create_source(
+                "github-ai-tools",
+                "GitHub AI Tools",
+                "github_search",
+                "https://api.github.com/search/repositories?q=AI+tool",
+            )
+            repository.create_source(
+                "github-changelog",
+                "GitHub Changelog",
+                "rss",
+                "https://example.com/feed",
+            )
+            observed_at = datetime(2026, 6, 23, 4, 21, tzinfo=timezone.utc)
+            repository.observe_candidate_signal(
+                source_id="github-ai-tools",
+                external_id="101",
+                canonical_url="https://github.com/example/ai-tool",
+                title="example/ai-tool",
+                excerpt="A useful AI agent directory. Language: TypeScript Topics: ai-agents, ai-directory",
+                published_at=observed_at - timedelta(days=10),
+                observed_at=observed_at,
+                categories=["GitHub Repository", "ai-agents", "ai-directory"],
+                adoption_signals={
+                    "stars": 1200,
+                    "forks": 88,
+                    "updated_at": "2026-06-22T12:00:00Z",
+                    "rank": 1,
+                },
+            )
+            repository.observe_candidate_signal(
+                source_id="github-changelog",
+                external_id="ignored",
+                canonical_url="https://example.com/changelog",
+                title="Ignored non-search source",
+                excerpt="Not a repository search result.",
+                published_at=observed_at,
+                observed_at=observed_at,
+            )
+            client = TestClient(create_app(db_path))
+
+            response = client.get("/api/v1/trending-tools")
+
+            self.assertEqual(response.status_code, 200)
+            payload = response.json()
+            self.assertEqual(payload["meta"], {})
+            self.assertEqual(len(payload["data"]), 1)
+            tool = payload["data"][0]
+            self.assertEqual(tool["id"], 1)
+            self.assertEqual(tool["name"], "ai-tool")
+            self.assertEqual(tool["fullName"], "example/ai-tool")
+            self.assertEqual(tool["description"], "A useful AI agent directory.")
+            self.assertEqual(tool["url"], "https://github.com/example/ai-tool")
+            self.assertEqual(tool["stars"], 1200)
+            self.assertEqual(tool["forks"], 88)
+            self.assertEqual(tool["language"], "TypeScript")
+            self.assertEqual(tool["topics"], ["ai-agents", "ai-directory"])
+            self.assertEqual(tool["ownerAvatar"], "https://github.com/example.png?size=96")
+            self.assertEqual(tool["updatedAt"], "2026-06-22T12:00:00Z")
+
+    def test_trending_tools_collect_creates_default_github_search_source_and_job(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            db_path = Path(temp_dir) / "hotspot-v2.db"
+            client = TestClient(create_app(db_path))
+
+            response = client.post("/api/v1/trending-tools/collect")
+
+            self.assertEqual(response.status_code, 202)
+            payload = response.json()["data"]
+            self.assertEqual(payload["source"]["source_id"], "github-ai-tools")
+            self.assertEqual(payload["source"]["kind"], "github_search")
+            self.assertTrue(payload["source"]["enabled"])
+            self.assertIn("search/repositories", payload["source"]["url"])
+            query = parse_qs(urlsplit(payload["source"]["url"]).query)
+            self.assertEqual(query["sort"], ["stars"])
+            self.assertEqual(query["order"], ["desc"])
+            self.assertEqual(query["per_page"], ["100"])
+            self.assertIn("created:>=", query["q"][0])
+            self.assertEqual(payload["job"]["job_type"], "collect_source")
+            self.assertEqual(payload["job"]["payload_reference"], "github-ai-tools")
+
+    def test_trending_tools_collect_uses_user_selected_created_date_and_page_size(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            db_path = Path(temp_dir) / "hotspot-v2.db"
+            client = TestClient(create_app(db_path))
+
+            response = client.post(
+                "/api/v1/trending-tools/collect",
+                json={"created_since": "2026-06-16", "per_page": 50},
+            )
+
+            self.assertEqual(response.status_code, 202)
+            source_url = response.json()["data"]["source"]["url"]
+            query = parse_qs(urlsplit(source_url).query)
+            self.assertEqual(
+                query["q"],
+                ["AI tool topic:ai created:>=2026-06-16"],
+            )
+            self.assertEqual(query["per_page"], ["50"])
+
+    def test_trending_tools_collect_rejects_invalid_page_size(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            db_path = Path(temp_dir) / "hotspot-v2.db"
+            client = TestClient(create_app(db_path))
+
+            response = client.post(
+                "/api/v1/trending-tools/collect",
+                json={"created_since": "2026-06-16", "per_page": 101},
+            )
+
+            self.assertEqual(response.status_code, 422)
+
+    def test_trending_tools_search_returns_live_github_results_without_database_records(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            db_path = Path(temp_dir) / "hotspot-v2.db"
+            client = TestClient(create_app(db_path))
+            github_payload = {
+                "items": [
+                    {
+                        "id": 101,
+                        "name": "ai-tool",
+                        "full_name": "example/ai-tool",
+                        "description": "A useful AI tool directory.",
+                        "html_url": "https://github.com/example/ai-tool",
+                        "stargazers_count": 1200,
+                        "forks_count": 88,
+                        "language": "TypeScript",
+                        "topics": ["ai-agents", "ai-directory"],
+                        "updated_at": "2026-06-22T12:00:00Z",
+                        "owner": {"avatar_url": "https://avatars.githubusercontent.com/u/1?v=4"},
+                    }
+                ]
+            }
+
+            with patch("hotspot_v2.web.fetch_json_payload", return_value=github_payload) as fetch_json:
+                response = client.post(
+                    "/api/v1/trending-tools/search",
+                    json={"created_since": "2026-06-16", "per_page": 100},
+                )
+
+            self.assertEqual(response.status_code, 200)
+            fetch_url = fetch_json.call_args.args[0]
+            query = parse_qs(urlsplit(fetch_url).query)
+            self.assertEqual(query["q"], ["AI tool topic:ai created:>=2026-06-16"])
+            self.assertEqual(query["per_page"], ["100"])
+            payload = response.json()["data"]
+            self.assertEqual(payload["query"]["created_since"], "2026-06-16")
+            self.assertEqual(payload["query"]["per_page"], 100)
+            self.assertEqual(len(payload["tools"]), 1)
+            self.assertEqual(payload["tools"][0]["fullName"], "example/ai-tool")
+            self.assertEqual(payload["tools"][0]["stars"], 1200)
+            self.assertEqual(V2Repository(db_path).list_candidate_signals(), [])
 
     def test_intelligence_topics_api_exposes_standalone_signal_topics(self):
         with tempfile.TemporaryDirectory() as temp_dir:

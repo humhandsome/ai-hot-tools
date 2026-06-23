@@ -606,6 +606,15 @@ def build_provider_prompt(request: dict[str, Any], *, prompt_version: str) -> st
             "related_signals": request["related_signals"],
             "proposed_relationships": request["proposed_relationships"],
             "deterministic_facts": request["deterministic_facts"],
+            "summary_requirements": [
+                "conclusion.summary 必须是面向每日简报的项目介绍，不要只写一句泛化描述。",
+                "摘要应覆盖：项目定位、覆盖范围、适用人群或使用价值。",
+                "如果证据能支持，也要点出持续更新、提交机制、筛选质量、局限或风险。",
+                "不要使用“定位：”“覆盖范围：”“使用价值：”这类标签，写成一段自然语言。",
+                "不要直接堆叠证据原文、README 长句或 Topics 列表。",
+                "只使用 related_signals 和 deterministic_facts 中能被证据支持的信息。",
+                "建议 70 到 140 个中文字符，信息密度优先，不写营销口号。",
+            ],
             "required_response": {
                 "relationship_decisions": [
                     {"relationship_id": "int", "decision": "confirmed|rejected", "reason": "string"}
